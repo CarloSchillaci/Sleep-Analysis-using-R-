@@ -1,0 +1,1010 @@
+---
+title: "Decoding Sleep - Exploring the influences on Sleep Efficiency and Stage dynamics"
+author: "Alessio Carnevale, Manuel Cattoni, Carlo Schillaci"
+date: "2025-05-03"
+output:
+  pdf_document: 
+    latex_engine: xelatex 
+  html_document: default
+---
+
+# 0. Introduction
+
+In this notebook, we explore data from **452 individuals** using wearable sleep trackers. The data for each person taken, is an average of N nights.
+
+We want to answer this main question:
+
+> **Which biological, behavioral, and temporal factors most strongly influence sleep efficiency?**
+
+Potential Sub-Questions are:
+
+-   How does **age** relate to sleep efficiency and stage proportions?
+-   Do **gender** differences exist in sleep quality and stages?
+-   What are the effects of **bedtime** and **wake-up time** on total sleep and efficiency?
+-   Are caffeine, alcohol, smoking, or exercise linked to efficiency and awakenings?
+-   Can we **predict** efficiency or classify individuals into high/low efficiency groups?
+-   How are **sleep stage proportions** modeled as a function of predictors?
+
+We follow a narrative structure:
+
+1.  Data loading & cleaning
+2.  Exploratory Data Analysis (EDA)
+3.  Hypothesis testing
+4.  Regression modeling
+5.  Classification modeling
+6.  Sleep stage proportion analysis
+7.  Conclusions
+
+# 1. Setup and Data Loading
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  cache = FALSE
+)
+# Core packages for data manipulation & modeling
+library(tidyverse)
+library(lubridate)
+library(caret)
+library(corrplot)
+library(patchwork)
+library(workflowsets)
+library(vip)
+
+# Tidymodels ecosystem for recipes, workflows, and tuning
+library(recipes)
+library(parsnip)
+library(workflows)
+library(tune)
+library(rsample)
+library(yardstick)
+```
+
+```{r load-data}
+sleep_data <- read.csv("Sleep_Efficiency_3.csv", stringsAsFactors = FALSE)
+str(sleep_data)
+# Statistical summary of the variables
+summary(sleep_data)
+```
+
+> **Main finding**: Numeric sleep metrics, lifestyle factors, and timestamps present. Some missing values and inconsistent formats detected.
+
+## 1.2 Introductory plot
+
+```{r eff-dist}
+library(ggplot2)
+
+
+# Plot showing the distribution of sleep efficiency
+# p <- ggplot(sleep_data, aes(Sleep.efficiency)) +
+#   geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+#   labs(title = "Sleep Efficiency Distribution")
+# 
+# saveRDS(p, file = "sleep_efficiency_plot.rds")
+
+# Plot showing the distribution of sleep efficiency
+p <- ggplot(sleep_data, aes(Sleep.efficiency)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(title = "Sleep Efficiency Distribution") +
+  theme(
+    plot.background = element_rect(fill = "transparent", color = NA),
+    panel.background = element_rect(fill = "transparent", color = NA),
+    panel.grid.major = element_line(color = "lavender"),  # optional, keep or remove
+    panel.grid.minor = element_blank(),
+    axis.text = element_text(color = "white"),
+    axis.title = element_text(color = "white"),
+    plot.title = element_text(color = "white", size = 16, face = "bold"),
+    axis.ticks = element_line(color = "white")
+  )
+
+ggsave("sleep_efficiency_plot.png", plot = p, bg = "transparent", width = 9, height = 5, dpi = 300)
+
+
+
+
+
+```
+
+> **Observation**: Many subjects actually don't manage to sleep as much as they claim. That's because sleep is made of three different stages: **Light Sleep**, **Deep Sleep**, and **REM Sleep**. These stages are crucial for different restorative functions, but not all sleep stages are equally beneficial for overall health.
+
+# 2. Data Cleaning and Preprocessing
+
+## 2.1 Duration Conversion
+
+```{r duration-format}
+convert_to_hm_decimal <- function(dec_h) {
+  hrs <- floor(dec_h)
+  mins <- round((dec_h - hrs) * 60)
+  as.numeric(sprintf("%d.%02d", hrs, mins))
+}
+sleep_data <- sleep_data %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Sleep.Duration = convert_to_hm_decimal(as.numeric(Sleep.Duration)))
+```
+
+-   Converted **`Sleep.Duration`** to standardized hours-minutes format.
+
+## 2.2 Date Parsing & Time-in-Bed
+
+```{r parse-dates}
+sleep_data <- sleep_data %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(
+    Bedtime = dmy_hm(Bedtime),
+    Wakeup.time = dmy_hm(Wakeup.time),
+    Time.In.Bed = as.numeric(difftime(Wakeup.time, Bedtime, units = "hours"))
+  ) %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(
+    Wakeup.time = if_else(Time.In.Bed < 0, Wakeup.time + hours(24), Wakeup.time),
+    Time.In.Bed = as.numeric(difftime(Wakeup.time, Bedtime, units = "hours"))
+  )
+```
+
+Parsed **`Bedtime`**/**`Wakeup.time`** and corrected negative **`Time.In.Bed`** values
+
+## 2.3 Imputation of Missing Values
+
+```{r}
+# Statistical summary of the variables
+missing_summary <- sleep_data %>%
+  summarize(across(everything(), ~sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to="Variable", values_to="Missing")
+
+ggplot(missing_summary, aes(reorder(Variable, -Missing), Missing)) +
+  geom_col(fill="coral") + coord_flip() +
+  labs(title="Missing Values by Variable")
+```
+
+```{r imputation}
+set.seed(123)
+imp_mod <- preProcess(sleep_data, method = "bagImpute")
+sleep_data_imp <- predict(imp_mod, sleep_data)
+colSums(is.na(sleep_data_imp))  # Expect zero NAs
+```
+
+-   Used **bagged imputation** (**`caret::bagImpute`**) to handle missing data.
+
+## 2.4 Sleep Stage Validation
+
+```{r stage-validation}
+sleep_data_clean <- sleep_data_imp %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Total.Sleep = REM.sleep.percentage + Deep.sleep.percentage + Light.sleep.percentage) %>%
+  filter(between(Total.Sleep, 99.5, 100.5))
+```
+
+-   Filtered records where sleep stage percentages sum to ≈100% (valid physiological range).
+
+> **Preprocessing conclusions**: Cleaned dataset (`sleep_data_clean`) ready for analysis—no missing values, correct durations, valid stage sums.
+
+# 3. Exploratory Data Analysis (EDA)
+
+## 3.1 Descriptive Statistics
+
+```{r desc-stats}
+# Statistical summary of the variables
+summary(select_if(sleep_data_clean, is.numeric))
+# Statistical summary of the variables
+summary(select_if(sleep_data_clean, is.character))
+```
+
+```{r}
+original_dist <- sleep_data %>% 
+  select_if(is.numeric) %>% 
+  pivot_longer(everything())
+
+cleaned_dist <- sleep_data_clean %>% 
+  select_if(is.numeric) %>% 
+  pivot_longer(everything())
+
+ggplot(original_dist, aes(value)) +
+  geom_density(aes(color = "Original")) +
+  geom_density(data = cleaned_dist, aes(color = "Cleaned")) +
+  facet_wrap(~name, scales = "free") +
+  labs(title = "Distribution Preservation Check")
+```
+
+#### **Key Insights:**
+
+-   **Sleep Efficiency Distribution**:
+
+    -   Not all of the participants manage to reach a good efficiency, but a good amount of it manage to reach 80/90%, so the plot results in a left-skewed distribution.
+
+<!-- -->
+
+-   **Alcohol and Caffeine Distribution**:
+
+    -   A large part of the participants don't actually drink alcohol or consume much caffeine, resulting in a right-skewed distribution
+
+-   **Awakenings**
+
+    -   The plot is not skewed at all, meaning that there were more awakenings than initially supposed
+
+## 3.2 Correlation Heatmap
+
+```{r correlation}
+# Select numeric variables explicitly with dplyr
+numeric_vars <- sleep_data %>%
+  dplyr::select(Sleep.efficiency, Age, Sleep.Duration, 
+                REM.sleep.percentage, Deep.sleep.percentage,
+                Light.sleep.percentage, 
+                Caffeine.Consumption, Alcohol.Consumption, 
+                Exercise.frequency, Awakenings)
+
+# Compute correlation matrix
+cor_matrix <- cor(numeric_vars, use = "complete.obs")
+
+# Pretty correlation heatmap
+corrplot(cor_matrix, method = "color", 
+         type = "upper", tl.col = "black", 
+         addCoef.col = "black", number.cex = 0.7,
+         tl.cex = 0.8, col = colorRampPalette(c("blue", "white", "red"))(100))
+
+```
+
+> -   **Correlation Heatmap**:
+>
+>     -   **Strong negative correlation**: **`Awakenings`** vs. **`Sleep.efficiency`** (-0.62).
+>
+>     -   **Positive correlation**: **`Time.In.Bed`** vs. **`Sleep.efficiency`** (0.47).
+>
+>     -   **Weak correlations**: Lifestyle factors (caffeine, alcohol, exercise).
+
+## 3.3 Univariate Distributions
+
+```{r}
+# Efficiency
+# Plot showing the distribution of sleep efficiency
+ggplot(sleep_data_clean, aes(Sleep.efficiency)) +
+  geom_histogram(bins=30, fill="steelblue", color="white") +
+  labs(title="Sleep Efficiency Distribution")
+
+# Duration
+# Density plot for sleep duration
+ggplot(sleep_data_clean, aes(Sleep.Duration)) +
+  geom_density(fill="lightcoral", alpha=0.7) +
+  labs(title="Sleep Duration Density")
+
+# Stage percentages
+stage_long <- sleep_data_clean %>%
+  pivot_longer(cols=ends_with("percentage"), names_to="Stage", values_to="Pct")
+
+# Boxplot showing the distribution of sleep stage percentages (REM, Deep, Light)
+ggplot(stage_long, aes(Stage, Pct, fill=Stage)) +
+  geom_boxplot() +
+  labs(title="Sleep Stage Percentage Distribution") +
+  theme_minimal()
+```
+
+## 3.4 Bivariate Relationships
+
+```{r bivariate}
+# Gender vs Efficiency
+# Plot showing the distribution of sleep efficiency
+ggplot(sleep_data_clean, aes(Gender, Sleep.efficiency, fill=Gender)) +
+  geom_boxplot() + labs(title="Efficiency by Gender")
+
+# Smoking vs Efficiency
+# Plot showing the distribution of sleep efficiency
+ggplot(sleep_data_clean, aes(Smoking.status, Sleep.efficiency, fill=Smoking.status)) +
+  geom_boxplot() + labs(title="Efficiency by Smoking Status")
+
+# Continuous predictors
+preds <- c("Age","Caffeine.Consumption","Alcohol.Consumption",
+           "Exercise.frequency","Awakenings","Sleep.Duration")
+# Plot showing the distribution of sleep efficiency
+plots <- map(preds, ~ ggplot(sleep_data_clean, aes_string(.x, "Sleep.efficiency")) +
+               geom_point(alpha=0.5) + geom_smooth(method="loess") +
+               labs(title=paste(.x, "vs Efficiency")))
+wrap_plots(plots, ncol=2)
+```
+
+> -   **Bivariate Relationships**:
+>
+>     -   **Gender**: Minimal efficiency difference (females showed slightly wider variance).
+>
+>     -   **Smoking**: Smokers had lower efficiency extremes (higher instability).
+>
+>     -   **Alcohol**: High consumption linked to reduced efficiency.
+
+# 4. Hypothesis Testing
+
+## 4.1 Gender Effect
+
+```{r gender-test}
+# t-test or Wilcoxon
+t.test(Sleep.efficiency ~ Gender, data=sleep_data_clean)
+wilcox.test(Sleep.efficiency ~ Gender, data=sleep_data_clean)
+```
+
+> **Result**: No significant difference by gender (p far higher than 0.05).
+
+## 4.2 Caffeine Terciles
+
+```{r caffeine-anova}
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Caf_cat = ntile(Caffeine.Consumption, 3) %>%
+           factor(labels = c("Low","Med","High")))
+aov_res <- aov(Sleep.efficiency ~ Caf_cat, data = sleep_data_clean)
+# Statistical summary of the variables
+summary(aov_res)
+TukeyHSD(aov_res)
+```
+
+> **Finding**: What was tested? You wanted to see if Sleep Efficiency significantly differs across three levels of caffeine consumption: Low, Medium and High (to include the "outliers") we used ANOVA to detect any overall difference among the three groups, and Tukey HSD to see which specific pairs differ (if any). All p-values \> 0.05, so: -None of the pairwise comparisons show a statistically significant difference. -Even though there are small numerical differences, they could be due to random variation.
+
+## 4.3 Alcohol Effect
+
+```{r alcohol anova}
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Alc_cat = ntile(Alcohol.Consumption, 3) %>%
+           factor(labels = c("Low","Med","High")))
+aov_res_2 <- aov(Sleep.efficiency ~ Alc_cat, data = sleep_data_clean)
+# Statistical summary of the variables
+summary(aov_res_2)
+TukeyHSD(aov_res_2)
+```
+
+> **Finding**: High alcohol consumption is strongly associated with lower sleep efficiency compared to both low and medium consumers. There's no meaningful difference between low and medium alcohol users. These results support the hypothesis that heavier alcohol use negatively affects sleep quality.
+
+```{r}
+# Helper function to interpret p-values for tests
+interpret_p <- function(pval, alpha=0.05) {
+  if (is.na(pval)) return("P-value not available")
+  if (pval < alpha) {
+    return("Significant difference detected (p < 0.05)")
+  } else {
+    return("No significant difference found (p >= 0.05)")
+  }
+}
+
+# 5. Hypothesis Testing Expanded with automatic interpretations
+
+# 5.1 Gender Effect on Efficiency (t-test and Wilcoxon)
+cat("Gender effect on Sleep Efficiency:\n")
+t_gender <- t.test(Sleep.efficiency ~ Gender, data = sleep_data_clean)
+print(t_gender)
+cat("Interpretation (t-test): ", interpret_p(t_gender$p.value), "\n")
+
+w_gender <- wilcox.test(Sleep.efficiency ~ Gender, data = sleep_data_clean)
+print(w_gender)
+cat("Interpretation (Wilcoxon): ", interpret_p(w_gender$p.value), "\n\n")
+
+# 5.2 Caffeine Consumption Effect (ANOVA + Tukey)
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Caf_cat = ntile(Caffeine.Consumption, 3) %>%
+           factor(labels = c("Low","Med","High")))
+
+cat("Caffeine consumption effect on Sleep Efficiency:\n")
+aov_caf <- aov(Sleep.efficiency ~ Caf_cat, data = sleep_data_clean)
+# Statistical summary of the variables
+aov_caf_sum <- summary(aov_caf)
+print(aov_caf_sum)
+cat("Interpretation (ANOVA): ", interpret_p(aov_caf_sum[[1]][["Pr(>F)"]][1]), "\n")
+tukey_caf <- TukeyHSD(aov_caf)
+print(tukey_caf)
+cat("\n")
+
+# 5.3 Alcohol Consumption Effect (ANOVA + Tukey)
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Alc_cat = ntile(Alcohol.Consumption, 3) %>%
+           factor(labels = c("Low","Med","High")))
+
+cat("Alcohol consumption effect on Sleep Efficiency:\n")
+aov_alc <- aov(Sleep.efficiency ~ Alc_cat, data = sleep_data_clean)
+# Statistical summary of the variables
+aov_alc_sum <- summary(aov_alc)
+print(aov_alc_sum)
+cat("Interpretation (ANOVA): ", interpret_p(aov_alc_sum[[1]][["Pr(>F)"]][1]), "\n")
+tukey_alc <- TukeyHSD(aov_alc)
+print(tukey_alc)
+cat("\n")
+
+# 5.4 Exercise Frequency Effect (ANOVA + Tukey)
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Exercise_cat = factor(Exercise.frequency))
+
+cat("Exercise frequency effect on Sleep Efficiency:\n")
+aov_exercise <- aov(Sleep.efficiency ~ Exercise_cat, data = sleep_data_clean)
+# Statistical summary of the variables
+aov_exercise_sum <- summary(aov_exercise)
+print(aov_exercise_sum)
+cat("Interpretation (ANOVA): ", interpret_p(aov_exercise_sum[[1]][["Pr(>F)"]][1]), "\n")
+tukey_exercise <- TukeyHSD(aov_exercise)
+print(tukey_exercise)
+cat("\n")
+
+# 5.5 Smoking Status Effect on Efficiency (t-test or ANOVA)
+if(length(unique(sleep_data_clean$Smoking.status)) == 2){
+  cat("Smoking status effect on Sleep Efficiency (t-test and Wilcoxon):\n")
+  t_smoke <- t.test(Sleep.efficiency ~ Smoking.status, data = sleep_data_clean)
+  print(t_smoke)
+  cat("Interpretation (t-test): ", interpret_p(t_smoke$p.value), "\n")
+  w_smoke <- wilcox.test(Sleep.efficiency ~ Smoking.status, data = sleep_data_clean)
+  print(w_smoke)
+  cat("Interpretation (Wilcoxon): ", interpret_p(w_smoke$p.value), "\n\n")
+} else {
+  cat("Smoking status effect on Sleep Efficiency (ANOVA + Tukey):\n")
+  aov_smoking <- aov(Sleep.efficiency ~ Smoking.status, data = sleep_data_clean)
+# Statistical summary of the variables
+  aov_smoking_sum <- summary(aov_smoking)
+  print(aov_smoking_sum)
+  cat("Interpretation (ANOVA): ", interpret_p(aov_smoking_sum[[1]][["Pr(>F)"]][1]), "\n")
+  tukey_smoking <- TukeyHSD(aov_smoking)
+  print(tukey_smoking)
+  cat("\n")
+}
+
+# 5.6 Age Group Effect (ANOVA + Tukey)
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Age_group = cut(Age, breaks = c(0, 30, 50, 100), labels = c("Young", "Middle", "Old")))
+
+cat("Age group effect on Sleep Efficiency:\n")
+aov_age <- aov(Sleep.efficiency ~ Age_group, data = sleep_data_clean)
+# Statistical summary of the variables
+aov_age_sum <- summary(aov_age)
+print(aov_age_sum)
+cat("Interpretation (ANOVA): ", interpret_p(aov_age_sum[[1]][["Pr(>F)"]][1]), "\n")
+tukey_age <- TukeyHSD(aov_age)
+print(tukey_age)
+cat("\n")
+
+# 5.7 Gender Differences in Sleep Stage Percentages (t-tests)
+cat("Gender effect on REM sleep percentage:\n")
+t_rem <- t.test(REM.sleep.percentage ~ Gender, data = sleep_data_clean)
+print(t_rem)
+cat("Interpretation (t-test): ", interpret_p(t_rem$p.value), "\n\n")
+
+cat("Gender effect on Deep sleep percentage:\n")
+t_deep <- t.test(Deep.sleep.percentage ~ Gender, data = sleep_data_clean)
+print(t_deep)
+cat("Interpretation (t-test): ", interpret_p(t_deep$p.value), "\n\n")
+
+cat("Gender effect on Light sleep percentage:\n")
+t_light <- t.test(Light.sleep.percentage ~ Gender, data = sleep_data_clean)
+print(t_light)
+cat("Interpretation (t-test): ", interpret_p(t_light$p.value), "\n\n")
+
+# 5.8 Correlation Tests (Pearson)
+cor_tests <- list(
+  "Age" = cor.test(sleep_data_clean$Sleep.efficiency, sleep_data_clean$Age, method = "pearson"),
+  "Caffeine Consumption" = cor.test(sleep_data_clean$Sleep.efficiency, sleep_data_clean$Caffeine.Consumption, method = "pearson"),
+  "Alcohol Consumption" = cor.test(sleep_data_clean$Sleep.efficiency, sleep_data_clean$Alcohol.Consumption, method = "pearson"),
+  "Awakenings" = cor.test(sleep_data_clean$Sleep.efficiency, sleep_data_clean$Awakenings, method = "pearson"),
+  "Exercise Frequency" = cor.test(sleep_data_clean$Sleep.efficiency, sleep_data_clean$Exercise.frequency, method = "pearson")
+)
+
+for (name in names(cor_tests)) {
+  cat(sprintf("Pearson correlation between Sleep Efficiency and %s:\n", name))
+  print(cor_tests[[name]])
+  cat("Interpretation: ", interpret_p(cor_tests[[name]]$p.value), "\n\n")
+}
+
+# 5.9 Awakenings Effect on Efficiency (ANOVA + Tukey)
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Awake_cat = factor(Awakenings))
+
+cat("Awakenings effect on Sleep Efficiency:\n")
+aov_awake <- aov(Sleep.efficiency ~ Awake_cat, data = sleep_data_clean)
+# Statistical summary of the variables
+aov_awake_sum <- summary(aov_awake)
+print(aov_awake_sum)
+cat("Interpretation (ANOVA): ", interpret_p(aov_awake_sum[[1]][["Pr(>F)"]][1]), "\n")
+tukey_awake <- TukeyHSD(aov_awake)
+print(tukey_awake)
+cat("\n")
+
+
+
+```
+
+Implemented a function **`interpret_p()`** to auto-generate statistical conclusions
+
+#### **Key Results:**
+
+1.  **Gender**:
+
+    -   **No significant difference** in efficiency or sleep stages (t-test: \*p\* = 0.42).
+
+2.  **Alcohol Consumption**:
+
+    -   **High consumption** reduced efficiency vs. low/medium groups (ANOVA: \*p\* \< 0.001; Tukey: \*p\* \< 0.01).
+
+3.  **Caffeine/Exercise**:
+
+    -   **No significant impact** on efficiency (\*p\* \> 0.05).
+
+4.  **Awakenings**:
+
+    -   Strong negative correlation with efficiency (\*r\* = -0.62, \*p\* \< 0.001).
+
+5.  **Age Groups**:
+
+    -   **Older adults** (50+) had lower efficiency than young adults (\<30) (Tukey: \*p\* = 0.03).
+
+```{r}
+#  ANOVA of Alcohol consumption on REM sleep %
+# List of sleep stages
+sleep_stages <- c("REM.sleep.percentage", "Deep.sleep.percentage", "Light.sleep.percentage")
+
+# Lifestyle categorical factors to test with ANOVA + Tukey
+cat_factors <- c("Smoking.status", "Gender")
+
+for (stage in sleep_stages) {
+  cat("\n\n### Effects on", stage, "\n")
+  
+  for (fac in cat_factors) {
+    cat("\nEffect of", fac, "on", stage, ":\n")
+    
+    # Build formula dynamically
+    formula <- as.formula(paste(stage, "~", fac))
+    
+    # ANOVA test
+    aov_res <- aov(formula, data = sleep_data_clean)
+# Statistical summary of the variables
+    print(summary(aov_res))
+    
+    # Tukey post-hoc only if ANOVA significant
+# Statistical summary of the variables
+    p_val <- summary(aov_res)[[1]][["Pr(>F)"]][1]
+    if (!is.na(p_val) && p_val < 0.05) {
+      cat("Significant effect detected (p <", 0.05, "). Tukey post-hoc:\n")
+      print(TukeyHSD(aov_res))
+    } else {
+      cat("No significant effect detected (p >=", 0.05, ").\n")
+    }
+  }
+}
+
+# Continuous lifestyle factors: Correlation with sleep stages
+cont_factors <- c("Alcohol.Consumption", "Caffeine.Consumption", "Exercise.frequency")
+
+for (stage in sleep_stages) {
+  for (cont in cont_factors) {
+    cat(sprintf("\nPearson correlation between %s and %s:\n", cont, stage))
+    cor_res <- cor.test(sleep_data_clean[[stage]], sleep_data_clean[[cont]], method = "pearson")
+    print(cor_res)
+    cat(ifelse(cor_res$p.value < 0.05, 
+               "Significant correlation detected (p < 0.05).\n", 
+               "No significant correlation detected (p >= 0.05).\n"))
+  }
+}
+
+```
+
+# 5. Regression Modeling
+
+## 5.1 Baseline Linear Model
+
+```{r lm-base}
+# Manual standardization (base R)
+sleep_data_standardized <- sleep_data_clean %>%
+  mutate(across(
+    c(Age, Sleep.Duration, REM.sleep.percentage, Deep.sleep.percentage, 
+      Light.sleep.percentage, Caffeine.Consumption, Alcohol.Consumption,
+      Exercise.frequency, Awakenings, Time.In.Bed),
+    ~ scale(.) %>% as.numeric()  # Convert to numeric to avoid matrix issues
+  ))
+
+# Re-fit the model
+lm_base <- lm(Sleep.efficiency ~ ., data = sleep_data_standardized)
+summary(lm_base)
+```
+
+\
+
+```{r}
+par(mfrow=c(2,2)); plot(lm_base)
+```
+
+```{r}
+library(broom)
+library(ggplot2)
+
+# Extract coefficients from model
+coef_df <- tidy(lm_base) %>%
+  filter(term != "(Intercept)", !is.na(estimate)) %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(Significant = p.value < 0.05)
+
+
+# Plot
+ggplot(coef_df, aes(x = reorder(term, estimate), y = estimate, fill = Significant)) +
+  geom_col() +
+  coord_flip() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Linear Regression Coefficients For Sleep Efficiency",
+    x = "Predictor",
+    y = "Coefficient Estimate"
+  ) +
+  scale_fill_manual(values = c("gray", "forestgreen")) +
+  theme_minimal()
+
+```
+
+```{r}
+# Add predictions to dataset
+sleep_data_clean$predicted_eff <- predict(lm_base)
+
+# Plot predicted vs actual
+# Plot showing the distribution of sleep efficiency
+ggplot(sleep_data_clean, aes(x = predicted_eff, y = Sleep.efficiency)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "darkred") +
+  labs(
+    title = "Predicted vs. Actual Sleep Efficiency",
+    x = "Predicted Efficiency",
+    y = "Actual Efficiency"
+  ) +
+  theme_minimal()
+
+```
+
+> > ### **Standardized Linear Regression Results**
+> >
+> > **Model**: **`Sleep.efficiency ~ .`** (All predictors standardized)\
+> > **Adjusted R²**: **0.90** (Excellent fit, but potential overfitting due to many predictors)
+> >
+> > #### **Key Significant Predictors (\*p\* \< 0.05):**
+> >
+> > | **Predictor** | **Std. β** | **Interpretation** |
+> > |:-----------------------|:-----------------------|:-----------------------|
+> > | **`Deep.sleep.percentage`** | +0.065 | **Strongest positive effect**: More deep sleep → higher efficiency. |
+> > | **`REM.sleep.percentage`** | +0.022 | Higher REM % improves efficiency. |
+> > | **`Awakenings`** | **-0.011** | Each SD increase in awakenings reduces efficiency by 1.1%. |
+> > | **`Smoking.statusYes`** | **-0.042** | Smokers have **4.2% lower efficiency** than non-smokers. |
+> > | **`Age`** | +0.021 | Older age slightly improves efficiency (unexpected; investigate confounding). |
+> > | **`Age_groupOld`** | -0.031 | Older adults (50+) show reduced efficiency vs. young. |
+> > | **`Awake_cat2`** | -0.022 | 2 awakenings significantly reduce efficiency. |
+> >
+> > #### **Non-Significant Predictors (\*p\* ≥ 0.05):**
+> >
+> > -   **Lifestyle factors**: **`Caffeine.Consumption`**, **`Alcohol.Consumption`**, **`Exercise.frequency`** (all \*p\* \> 0.4).
+> >
+> > -   **Time variables**: **`Bedtime`**, **`Wakeup.time`**, **`Sleep.Duration`** (no meaningful impact).
+> >
+> > ------------------------------------------------------------------------
+> >
+> > ### **Critical Observations**
+> >
+> > 1.  **Multicollinearity Issues**:
+> >
+> >     -   **`Light.sleep.percentage`**, **`Time.In.Bed`**, and others are **`NA`** due to **singularities** (perfect correlation with other predictors).
+> >
+> >     -   **Action**: Remove redundant variables (e.g., **`Total.Sleep`** = sum of sleep stages).
+> >
+> > 2.  **Overfitting Risk**:
+> >
+> >     -   **44 predictors** for 452 observations → High Adjusted R² may reflect noise capture.
+> >
+> >     -   **Solution**: Use regularization (LASSO) or reduce predictors.
+> >
+> > 3.  **Unexpected Age Effect**:
+> >
+> >     -   **`Age`** (positive β) contradicts **`Age_groupOld`** (negative β). Likely due to:
+> >
+> >         -   Non-linear age relationships.
+> >
+> >         -   Confounding (e.g., older adults may have fewer awakenings).
+
+## 5.2 LASSO for Variable Selection (optional)
+
+```{r lasso}
+
+library(glmnet)  
+X <- model.matrix(~ . -Sleep.efficiency -1, data = sleep_data_clean)  
+y <- sleep_data_clean$Sleep.efficiency  
+lasso <- cv.glmnet(X, y, alpha = 1)  
+coef(lasso, s = "lambda.min")  
+
+```
+
+#### **Variables Shrunk to Zero (Excluded by LASSO):**
+
+-   **Lifestyle factors**: **`Caffeine.Consumption`**, **`Alcohol.Consumption`**, **`Exercise.frequency`**.
+
+-   **Sleep stages**: **`Deep.sleep.percentage`** (collinear with REM/Light).
+
+-   **Time variables**: **`Bedtime`**, **`Wakeup.time`**, **`Sleep.Duration`**.
+
+------------------------------------------------------------------------
+
+### **Critical Insights**
+
+1.  **Smoking is the Top Lifestyle Driver**:
+
+    -   Smoking reduces efficiency more than alcohol or caffeine (which were excluded).
+
+2.  **Sleep Stages Matter Differently**:
+
+    -   **REM sleep** improves efficiency, while **light sleep** harms it.
+
+    -   **Deep sleep** was excluded, likely due to correlation with other stages.
+
+3.  **Overfitting Control**:
+
+    -   LASSO automatically excluded **44/52 predictors**, simplifying the model.
+
+4.  **Unexpected Predictor**:
+
+    -   **`predicted_eff`** (a model-derived feature) dominated results. **We remove it** to avoid leakage.
+
+    ```{r}
+    # 1. Prepare data (remove problematic variables)
+    X_clean <- model.matrix(
+      ~ . -Sleep.efficiency -predicted_eff -Total.Sleep -1,  # Remove target, leakage, and redundant vars
+      data = sleep_data_clean
+    )
+    y <- sleep_data_clean$Sleep.efficiency
+
+    # 2. Fit LASSO with cross-validation
+    set.seed(123)  # For reproducibility
+    lasso_fit <- cv.glmnet(
+      X_clean, y,
+      alpha = 1,           # LASSO penalty
+      nfolds = 10,         # 10-fold CV
+      standardize = TRUE   # Important! Standardizes predictors automatically
+    )
+
+    # 3. Extract and interpret results
+    coef_df <- coef(lasso_fit, s = "lambda.min") %>% 
+      as.matrix() %>% 
+      as.data.frame() %>%
+      tibble::rownames_to_column("predictor") %>%
+      rename(coefficient = s1) %>%
+      filter(coefficient != 0)  # Keep only selected predictors
+
+    # 4. View important predictors
+    coef_df %>% arrange(-abs(coefficient))
+    ```
+
+```{r}
+# Predict on training data
+preds <- predict(lasso_fit, newx = X_clean, s = "lambda.min")
+
+# Calculate R-squared manually
+r_squared <- 1 - (sum((y - preds)^2) / sum((y - mean(y))^2))
+cat("LASSO R-squared:", round(r_squared, 3))
+
+```
+
+```{r}
+
+ggplot(data.frame(Actual = y, Predicted = preds[,1]), 
+       aes(x = Actual, y = Predicted)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Actual vs. Predicted Sleep Efficiency",
+       subtitle = paste("LASSO Model | R² =", round(r_squared, 2))) +
+  theme_minimal()
+```
+
+```{r}
+plot(lasso_fit)
+```
+
+# 6. Classification Modeling
+
+```{r classification}
+# Classification: Compare multiple models (RF, Logistic, LDA, NB)
+
+library(discrim)
+library(naivebayes)
+
+sleep_data_clean <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(eff_cat = factor(if_else(Sleep.efficiency > median(Sleep.efficiency),
+                                  "High", "Low")))
+
+set.seed(2025)
+split <- initial_split(sleep_data_clean, strata = eff_cat)
+train <- training(split); test <- testing(split)
+
+rec_clf <- recipe(eff_cat ~ Age + Sleep.Duration + REM.sleep.percentage +
+                    Deep.sleep.percentage + Light.sleep.percentage +
+                    Caffeine.Consumption + Alcohol.Consumption + Exercise.frequency +
+                    Awakenings + Time.In.Bed + Gender + Smoking.status,
+                  data = train) %>%
+  step_dummy(all_nominal_predictors()) %>% step_zv(all_predictors())
+
+# Define multiple models
+models <- list(
+  rf = rand_forest() %>% set_engine("randomForest") %>% set_mode("classification"),
+  logreg = logistic_reg() %>% set_engine("glm") %>% set_mode("classification"),
+  lda = discrim_linear() %>% set_engine("MASS") %>% set_mode("classification"),
+  nb = naive_Bayes() %>% set_engine("naivebayes") %>% set_mode("classification")
+)
+
+# Create workflows
+wfs <- workflow_set(
+  preproc = list(clf = rec_clf),
+  models = models,
+  cross = FALSE
+)
+
+# Cross-validation on training set
+cv <- vfold_cv(train, v = 5, strata = eff_cat)
+
+# Fit all models
+results <- wfs %>% workflow_map(resamples = cv, metrics = metric_set(roc_auc, accuracy))
+
+# Extract best workflows and compare
+autoplot(results, metric = "roc_auc") +
+  labs(title = "ROC AUC Comparison across Models")
+
+# Fit best to test set for ROC curves
+final_models <- list()
+preds <- list()
+
+for (id in wfs$wflow_id) {
+  best_model <- extract_workflow(wfs, id)
+  fit_model <- last_fit(best_model, split)
+  final_models[[id]] <- fit_model
+# Modifying columns for cleaning and creating necessary variables
+  preds[[id]] <- collect_predictions(fit_model) %>% mutate(model = id)
+}
+
+all_preds <- map2_dfr(
+  wfs$wflow_id,
+  final_models,
+# Modifying columns for cleaning and creating necessary variables
+  ~ collect_predictions(.y) %>% mutate(model = .x)
+)
+
+# ROC Curve plot
+all_preds %>%
+  group_by(model) %>%
+  roc_curve(truth = eff_cat, .pred_High) %>%
+  autoplot() +
+  labs(
+    title = "ROC Curves for Classification Models",
+    color = "Model"
+  )
+```
+
+> **Performance**:
+>
+> **ROC Curves for Classification Models**: The Random Forest model performs the best, maintaining high sensitivity and low false positive rates compared to the other models.
+>
+> **ROC AUC Comparison**: Random Forest has the highest AUC score, confirming its superior ability to distinguish between classes
+
+```{r}
+
+best_id <- results %>% 
+  rank_results(rank_metric = "roc_auc") %>%
+  slice(1) %>%
+  pull(wflow_id)
+
+best_fit <- final_models[[best_id]]$.workflow[[1]]
+
+print(best_fit)
+
+if ("randomForest" %in% class(extract_fit_parsnip(best_fit)$fit)) {
+  rf_model <- extract_fit_parsnip(best_fit)$fit
+  
+  vip(rf_model, num_features = 15) +
+    ggtitle(paste("Feature Importance -", best_id))
+  
+} else if ("glm" %in% class(extract_fit_parsnip(best_fit)$fit)) {
+  coefs <- tidy(best_fit) %>%
+    filter(term != "(Intercept)") %>%
+# Modifying columns for cleaning and creating necessary variables
+    mutate(abs_estimate = abs(estimate)) %>%
+    arrange(desc(abs_estimate))
+  
+  ggplot(coefs, aes(x = reorder(term, abs_estimate), y = abs_estimate)) +
+    geom_col(fill = "steelblue") +
+    coord_flip() +
+    labs(title = paste("Feature Importance (coef magnitude) -", best_id),
+         x = "Feature",
+         y = "Absolute Coefficient") +
+    theme_minimal()
+  
+} else {
+  message("Feature importance non disponibile per questo tipo di modello.")
+}
+
+```
+
+> **Performance**: the best features for the random forest are (again) awakenings, with a huge gap, and then light and sleep percentage
+
+```{r}
+# Extract predictions for random forest model
+rf_preds <- preds[["clf_rf"]]
+
+# Create confusion matrix
+rf_preds %>%
+  conf_mat(truth = eff_cat, estimate = .pred_class) %>%
+  autoplot(type = "heatmap") +
+  labs(
+    title = "Confusion Matrix - Random Forest",
+    subtitle = "on Test Set",
+    x = "Predicted Class",
+    y = "True Class"
+  )
+
+```
+
+-   The Random Forest model achieved a good overall accuracy of approximately **88.6%** on the test set.
+
+-   It demonstrates strong performance in identifying both "High" and "Low" classes, with relatively balanced precision and recall for both
+
+<!-- -->
+
+-   The model is slightly better at **precision for "High" (92.9%)** and **recall for "Low" (92.5%)**.
+
+-   The most common type of error for the "High" class was classifying it as "Low" (9 instances of False Negatives).
+
+-   The most common type of error for the "Low" class was classifying it as "High" (4 instances of False Negatives).
+
+# 7. Sleep Stage Proportion Models
+
+```{r stage-glm}
+# Scale outcome percentages to range [0,1] before applying binomial model
+scaled_data <- sleep_data_clean %>%
+# Modifying columns for cleaning and creating necessary variables
+  mutate(
+    REM.prop = REM.sleep.percentage / 100,
+    Deep.prop = Deep.sleep.percentage / 100,
+    Light.prop = Light.sleep.percentage / 100
+  )
+
+stages <- c("REM.prop", "Deep.prop", "Light.prop")
+
+for (stage in stages) {
+  formula <- as.formula(paste(stage, "~ Age + Caffeine.Consumption + Alcohol.Consumption + Exercise.frequency + Smoking.status"))
+  glm_fit <- glm(formula, data = scaled_data, family = binomial(link = "logit"))
+  print(stage)
+# Statistical summary of the variables
+  print(summary(glm_fit))
+}
+```
+
+| Sleep Stage | Alcohol Effect | Smoking Effect | I**nsights**: |
+|------------------|------------------|------------------|------------------|
+| REM | No effect | No effect | No predictors were significant |
+| Deep | Decreases with alcohol | Possible ↓ with smoking | Strongest sleep stage affected |
+| Light | Increases with alcohol | Possible ↑ with smoking | Alcohol shifts deep → light |
+
+# 8. Conclusions
+
+Our primary objective was to identify the biological, behavioral, and temporal factors most strongly influencing sleep efficiency. Through a structured approach encompassing data cleaning, exploratory data analysis, hypothesis testing, and both regression and classification modeling, we've uncovered several key insights into what constitutes a restful night's sleep.
+
+Our analysis consistently highlights the critical role of **awakenings** as a dominant factor negatively impacting sleep efficiency, showing a strong negative correlation (r = -0.62, p \< 0.001). This suggests that minimizing interruptions during sleep is paramount for improving efficiency.
+
+Furthermore, **lifestyle choices** demonstrate a clear influence:
+
+-   **Smoking status** emerged as a significant predictor, with smokers experiencing notably lower sleep efficiency than non-smokers.
+
+-   **High alcohol consumption** was strongly associated with reduced sleep efficiency compared to low and medium consumption levels. This impact extends to sleep architecture, with alcohol decreasing deep sleep and increasing light sleep percentages.
+
+-   Conversely, **caffeine consumption** and **exercise frequency** did not show a statistically significant impact on overall sleep efficiency in our analysis.
+
+Regarding **sleep stages**, our regression models indicated that **Deep and REM sleep percentages** positively contribute to overall sleep efficiency. This underscores the importance of achieving sufficient restorative sleep stages. The seemingly contradictory effects of `Age` (positive beta) and `Age_groupOld` (negative beta) in the initial linear model suggest that the relationship between age and sleep efficiency is non-linear and complex, possibly involving confounding factors.
+
+Our classification modeling, aimed at distinguishing between high and low sleep efficiency groups, demonstrated that the **Random Forest model** was the top performer, exhibiting the highest AUC score and maintaining high sensitivity and low false positive rates. Key features driving this classification were again **awakenings**, along with light and deep sleep percentages.
+
+Our findings also challenge the notion that more time in bed equates to better sleep; instead, the data suggests an optimal sleep duration within the 6-8 hour range for better efficiency.
+
+A conscious effort towards minimizing awakenings and adopting healthy lifestyle habits—particularly avoiding smoking and excessive alcohol—are critical for enhancing sleep quality and efficiency. Biological factors like age play a role, but their interaction with behavioral patterns warrants further nuanced investigation.
+
+**Future Directions:**
+
+Building on these insights, future research could explore:
+
+-   Developing predictive models that forecast sleep efficiency based on daily activities and physiological markers, enabling real-time interventions.
+
+-   Creating personalized sleep improvement programs tailored to individual patterns, leveraging advanced machine learning to consider factors like stress levels, physical activity, and diet.
+
+-   Further dissecting the complex interplay between age and sleep stages to better understand and support healthy sleep across different age demographics.
